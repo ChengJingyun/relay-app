@@ -13,6 +13,23 @@ const MAX_QUEUED_BYTES = 4 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS = 10_000;
 const IDLE_TIMEOUT_MS = 5 * 60_000;
 const HEADER_TIMEOUT_MS = 15_000;
+// Monthly traffic cap (both directions counted). In-memory only: the counter
+// resets when the process restarts, so keep headroom under the platform quota.
+const MAX_BYTES = Math.floor(Number(process.env.MAX_GB || 9.5) * 1e9);
+let usageMonth = '';
+let usageBytes = 0;
+function addUsage(n) {
+  const now = new Date();
+  const month = `${now.getUTCFullYear()}-${now.getUTCMonth()}`;
+  if (month !== usageMonth) { usageMonth = month; usageBytes = 0; }
+  usageBytes += n;
+  return usageBytes <= MAX_BYTES;
+}
+function overCap() {
+  const now = new Date();
+  const month = `${now.getUTCFullYear()}-${now.getUTCMonth()}`;
+  return month === usageMonth && usageBytes > MAX_BYTES;
+}
 
 function failStartup(message) {
   console.error(`startup error: ${message}`);
@@ -423,6 +440,7 @@ class Session {
     target.on('data', (chunk) => {
       this.touch();
       if (this.closed) return;
+      if (!addUsage(chunk.length)) { target.destroy(); this.destroy(); return; }
       const ok = this.sendWs(2, chunk);
       if (!ok) {
         target.pause();
@@ -443,6 +461,7 @@ class Session {
 
   writeToTarget(msg) {
     if (!this.target || this.target.destroyed) return;
+    if (!addUsage(msg.length)) { this.target.destroy(); this.destroy(); return; }
     const ok = this.target.write(msg);
     if (!ok) {
       this.socket.pause();
@@ -481,6 +500,11 @@ server.on('upgrade', (req, socket, head) => {
   const upgradeOk = String(req.headers.upgrade || '').toLowerCase() === 'websocket';
   if (pathname !== WSPATH || !key || !upgradeOk) {
     socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  if (overCap()) {
+    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
     socket.destroy();
     return;
   }
